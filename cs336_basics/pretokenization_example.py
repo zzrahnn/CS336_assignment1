@@ -1,6 +1,9 @@
 import os
+import re
 from typing import BinaryIO
 from multiprocessing import Pool
+from functools import partial
+from collections import Counter
 
 
 def find_chunk_boundaries(
@@ -49,16 +52,36 @@ def find_chunk_boundaries(
     # Make sure all boundaries are unique, but might be fewer than desired_num_chunks
     return sorted(set(chunk_boundaries))
 
+def pre_tokenization(ind_pair: tuple[int,int], filepath: str) -> Counter:
+    """
+    Input index pairs of file locations and output list of bytes in UTF-8 for the subest strings.
+    """
+    PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+    start,end = ind_pair
+    with open(filepath, "rb") as file:
+        file.seek(start)
+        chunk = file.read(end-start).decode("utf-8", errors="ignore")
+    tokens = re.findall(PAT, chunk) # I don't understand this.
+    return Counter(tokens)
+
 ## Usage
-with open(..., "rb") as f:
+if __name__ == "__main__":
+    filepath = "test.txt"
     num_processes = 4
-    boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+    with open(filepath, "rb") as f:
+        boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
 
-    # The following is a serial implementation, but you can parallelize this
-    # by sending each start/end pair to a set of processes.
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
-        f.seek(start)
-        chunk = f.read(end - start).decode("utf-8", errors="ignore")
+        # The following is a serial implementation, but you can parallelize this
+        # by sending each start/end pair to a set of processes.
+        # boundary pairs i and i+1
+    boundary_pairs = [(start, end) for start,end in zip(boundaries[:-1], boundaries[1:])]
+    worker_f = partial(pre_tokenization, filepath)
+    with Pool(num_processes) as pool:
+        char_counts = pool.map(worker_f,boundary_pairs) # how do I merge it back for each results??
         # Run pre-tokenization on your chunk and store the counts for each pre-token
+    total_counts = Counter()
 
-### To do parallelize pre-tokenization first using multiprocessing. 
+    for counter in char_counts:
+        total_counts.update(counter)
+
+    print(total_counts.most_common(10))
