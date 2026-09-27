@@ -1,5 +1,6 @@
 import os
 from typing import BinaryIO
+from multiprocessing import Pool
 
 
 def find_chunk_boundaries(
@@ -48,7 +49,6 @@ def find_chunk_boundaries(
     # Make sure all boundaries are unique, but might be fewer than desired_num_chunks
     return sorted(set(chunk_boundaries))
 
-
 ## Usage
 with open(..., "rb") as f:
     num_processes = 4
@@ -60,3 +60,5 @@ with open(..., "rb") as f:
         f.seek(start)
         chunk = f.read(end - start).decode("utf-8", errors="ignore")
         # Run pre-tokenization on your chunk and store the counts for each pre-token
+
+### To do parallelize pre-tokenization first using multiprocessing. 
