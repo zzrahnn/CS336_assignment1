@@ -1,4 +1,3 @@
-if __name__ == "__main__":
     # ## Q1: chr(0) == Null
     # val_chr0 = chr(0)
     # print(val_chr0)
@@ -50,6 +49,3 @@ if __name__ == "__main__":
     # encode_string = "こ".encode('utf-8')
     # print(encode_string)
     # print(encode_string[:2].decode("utf-8"))
-
-
-    
