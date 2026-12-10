@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from collections.abc import Iterable
 from typing import IO, Any, BinaryIO
 
 import numpy.typing as npt
+import regex
 import torch
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
@@ -562,6 +564,123 @@ def get_tokenizer(
     raise NotImplementedError
 
 
+def find_chunk_boundaries(
+    file: BinaryIO,
+    desired_num_chunks: int,
+    split_special_token: bytes,
+) -> list[int]:
+    """
+    Chunk the file into parts that can be counted independently.
+    May return fewer chunks if the boundaries end up overlapping.
+    """
+    assert isinstance(split_special_token, bytes), "Must represent special token as a bytestring"
+
+    # Get total file size in bytes
+    file.seek(0, os.SEEK_END) # moves the file read system to the end of the file.
+    file_size = file.tell() # outputs the current position
+    file.seek(0) # change the position to 0
+
+    chunk_size = file_size // desired_num_chunks
+
+    # Initial guesses for chunk boundary locations, uniformly spaced
+    # Chunks start on previous index, don't include last index
+    chunk_boundaries = [i * chunk_size for i in range(desired_num_chunks + 1)] # indexes of all the chunk boundary ids
+    chunk_boundaries[-1] = file_size # last one shall be exactly at the boundary
+
+    mini_chunk_size = 4096  # Read ahead by 4k bytes at a time
+
+    for bi in range(1, len(chunk_boundaries) - 1):
+        initial_position = chunk_boundaries[bi] # start of a chunk
+        file.seek(initial_position)  # Start at boundary guess
+        while True:
+            mini_chunk = file.read(mini_chunk_size)  # Read a mini chunk
+
+            # If EOF (end of the file), was reached early than the last chunk initiated we keep everything after that to be starting full file siles.
+            if mini_chunk == b"": 
+                chunk_boundaries[bi] = file_size
+                break
+
+            # Find the special token in the mini chunk
+            found_at = mini_chunk.find(split_special_token)
+            if found_at != -1:
+                chunk_boundaries[bi] = initial_position + found_at 
+                # merge the content between start point and special token to previous trunk. Start the new trunk after the special token.
+                # I don't need to process the chunk_boundaries[bi] to chunk_boundaries[bi + 1] anymore because I only care about all the previous boundaries
+                # up to bi is not stand between 2 special tokens.
+                break
+            initial_position += mini_chunk_size # if I haven't found special token scan the next mini-chunk
+
+    # Make sure all boundaries are unique, but might be fewer than desired_num_chunks
+    return sorted(set(chunk_boundaries)) # this is when you reached to the end early and remove the duplicates.
+
+def pre_tokenization(
+    ind_pair: tuple[int, int],
+    filepath: str,
+    special_tokens: list[str] | None = None,
+) -> Counter:
+    """
+    Input index pairs of file locations and output list of bytes in UTF-8 for the subest strings.
+    """
+    PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+    start,end = ind_pair
+    with open(filepath, "rb") as file:
+        file.seek(start)
+        chunk = file.read(end-start).decode("utf-8", errors="ignore")
+    # Find all instances that matches these patterns.
+    # It tries from left to right to find the first one that matches.
+    if special_tokens:
+        special_pattern = "|".join(regex.escape(token) for token in sorted(special_tokens, key=len, reverse=True))
+        chunks = regex.split(special_pattern, chunk)
+    else:
+        chunks = [chunk]
+    return Counter(token for text in chunks for token in regex.findall(PAT, text))
+
+def merge(tokens: list[bytes], best_pair: tuple[bytes, bytes]) -> list[bytes]:
+    new_tokens = []
+    i = 0
+    while i < len(tokens):                      # fix 1
+        if i + 1 < len(tokens) and tokens[i] == best_pair[0] and tokens[i+1] == best_pair[1]:
+            new_tokens.append(best_pair[0] + best_pair[1])   # concat bytes
+            i += 2
+        else:
+            new_tokens.append(tokens[i])
+            i += 1
+    return new_tokens
+
+
+def build_adj_pairs(pre_tokenized_counter: Counter, word_tokens: dict) -> Counter:
+    # pre_tokenized_counter = [(' newest', 5), (' low', 4), (' widest', 3), ('\n', 2), ('low', 1), ('lower', 1), (' lower', 1), ('newest', 1)]
+    # word_tokens = {' low' -> [b' ', b'l', b'o', b'w']}
+    adj_pairs_total = Counter()
+    for text, count in pre_tokenized_counter.items():
+        tokens = word_tokens[text]              # current (already merged) tokens, fix 5
+        for i in range(len(tokens) - 1):
+            adj_pairs_total[(tokens[i], tokens[i+1])] += count   # fix 3
+    return adj_pairs_total                      # fix 4
+
+
+def bpe_tokenizer_trainer(pre_tokenized_counter: Counter, vocab_size: int, special_tokens: list[str]):
+    # pre_tokenized_counter = [(' newest', 5), (' low', 4), (' widest', 3), ('\n', 2), ('low', 1), ('lower', 1), (' lower', 1), ('newest', 1)]
+    vocab = {i: bytes([i]) for i in range(256)}
+    for tok in special_tokens:                  # fix 8
+        vocab[len(vocab)] = tok.encode("utf-8") # adding special token to the vocabulary.
+    merges = []
+
+    # each pre-token as a list of single bytes: ' low' -> [b' ', b'l', b'o', b'w']   THIS IS THE KEY STRUCTURE text -> tokens.
+    word_tokens = {text: [bytes([b]) for b in text.encode("utf-8")] for text in pre_tokenized_counter}
+
+    while len(vocab) < vocab_size:
+        adj_pairs_total = build_adj_pairs(pre_tokenized_counter, word_tokens)
+        if not adj_pairs_total:                 # nothing left to merge
+            break
+        best_pair = max(adj_pairs_total, key=lambda pair: (adj_pairs_total[pair], pair))
+        vocab[len(vocab)] = best_pair[0] + best_pair[1]   # fix 7: id -> bytes
+        merges.append(best_pair)
+        for text in word_tokens:                # apply merge, keep it for next round
+            # word_tokens[text] = [b' ', b'l', b'o', b'w']
+            word_tokens[text] = merge(word_tokens[text], best_pair)
+    return vocab, merges
+
 def run_train_bpe(
     input_path: str | os.PathLike,
     vocab_size: int,
@@ -589,4 +708,11 @@ def run_train_bpe(
                 representing that <token1> was merged with <token2>.
                 Merges are ordered by order of creation.
     """
-    raise NotImplementedError
+    # Problem train_bpe
+    input_path = os.fspath(input_path)
+    counts = pre_tokenization((0, os.path.getsize(input_path)), input_path, special_tokens)
+    vocab, merges = bpe_tokenizer_trainer(counts, vocab_size=vocab_size, special_tokens=special_tokens)
+    return vocab, merges
+
+
+
